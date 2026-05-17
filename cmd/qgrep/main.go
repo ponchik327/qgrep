@@ -32,6 +32,9 @@ const exitUsage = 2
 // minArgs is the minimum number of os.Args entries (program name + subcommand).
 const minArgs = 2
 
+// defaultReplicas is the default per-chunk replication factor (quorum = 2).
+const defaultReplicas = 3
+
 const usage = `qgrep — distributed grep with quorum
 
 usage:
@@ -84,6 +87,7 @@ func runSearch(ctx context.Context, args []string) int {
 	var (
 		workers    = fs.String("workers", "", "comma-separated list of worker addresses")
 		chunks     = fs.Int("chunks", 0, "number of chunks (0 = NumCPU)")
+		replicas   = fs.Int("replicas", defaultReplicas, "replicas per chunk (quorum = N/2+1)")
 		ignoreCase = fs.Bool("i", false, "ignore case")
 		invert     = fs.Bool("v", false, "select non-matching lines")
 		regexp     = fs.Bool("E", false, "interpret pattern as regexp")
@@ -118,7 +122,7 @@ func runSearch(ctx context.Context, args []string) int {
 
 	defer closeAll()
 
-	co, err := coordinator.New(clients, newLogger())
+	co, err := coordinator.New(coordinator.NewRoundRobinPool(clients), newLogger())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "qgrep: %v\n", err)
 
@@ -129,6 +133,7 @@ func runSearch(ctx context.Context, args []string) int {
 		Pattern:    fs.Arg(0),
 		File:       fs.Arg(1),
 		Chunks:     *chunks,
+		Replicas:   *replicas,
 		IgnoreCase: *ignoreCase,
 		Invert:     *invert,
 		Regexp:     *regexp,

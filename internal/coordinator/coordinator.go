@@ -1,13 +1,14 @@
 // Package coordinator implements qgrep's `search` mode.
 //
-// It plans the chunk layout locally, fans out one RPC per chunk to a
-// transport.Client (round-robin across workers), collects responses, and
-// emits the aggregated grep output. Quorum/replication will be added in a
-// later step; for now each chunk goes to exactly one worker.
+// It plans the chunk layout locally, fans each chunk out to N replicas drawn
+// from a WorkerPool, applies an N/2+1 quorum over the replies, retries from
+// other workers on failure, and emits the aggregated grep output.
 package coordinator
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -27,14 +28,19 @@ const (
 	ExitNoMatch = 1
 )
 
-// ErrNoWorkers is returned when New is called with no clients.
+// ErrNoWorkers is returned when the pool is empty.
 var ErrNoWorkers = errors.New("coordinator: no workers configured")
+
+// ErrQuorumFailed is wrapped when a chunk cannot reach quorum (either because
+// the pool is too small or because replicas diverge).
+var ErrQuorumFailed = errors.New("coordinator: quorum failed")
 
 // Options configure a single distributed search.
 type Options struct {
 	Pattern    string
 	File       string
 	Chunks     int // 0 → runtime.NumCPU()
+	Replicas   int // 0 → 1 (no replication); quorum threshold = Replicas/2+1
 	IgnoreCase bool
 	Invert     bool
 	Regexp     bool
@@ -42,16 +48,16 @@ type Options struct {
 	LineNo     bool
 }
 
-// Coordinator drives the distributed search across a fixed worker pool.
+// Coordinator drives the distributed search across a worker pool.
 type Coordinator struct {
-	clients []transport.Client
-	log     *slog.Logger
+	pool WorkerPool
+	log  *slog.Logger
 }
 
-// New returns a coordinator that fans work out across clients. A nil logger
-// is replaced with a no-op logger.
-func New(clients []transport.Client, log *slog.Logger) (*Coordinator, error) {
-	if len(clients) == 0 {
+// New returns a coordinator backed by pool. A nil logger is replaced with a
+// no-op logger.
+func New(pool WorkerPool, log *slog.Logger) (*Coordinator, error) {
+	if pool == nil || pool.Total() == 0 {
 		return nil, ErrNoWorkers
 	}
 
@@ -59,10 +65,10 @@ func New(clients []transport.Client, log *slog.Logger) (*Coordinator, error) {
 		log = slog.New(slog.DiscardHandler)
 	}
 
-	return &Coordinator{clients: clients, log: log}, nil
+	return &Coordinator{pool: pool, log: log}, nil
 }
 
-// Run performs the search and writes results to out. The return code follows
+// Run performs the search and writes results to out. Return code follows
 // grep's convention: 0 on at least one match, 1 on none.
 func (co *Coordinator) Run(ctx context.Context, out io.Writer, opts Options) (int, error) {
 	chunks, err := planChunks(opts)
@@ -70,7 +76,12 @@ func (co *Coordinator) Run(ctx context.Context, out io.Writer, opts Options) (in
 		return ExitNoMatch, err
 	}
 
-	results, err := co.dispatch(ctx, chunks, opts)
+	replicas := opts.Replicas
+	if replicas <= 0 {
+		replicas = 1
+	}
+
+	results, err := co.dispatch(ctx, chunks, opts, replicas)
 	if err != nil {
 		return ExitNoMatch, err
 	}
@@ -117,9 +128,11 @@ func planChunks(opts Options) ([]chunk.Chunk, error) {
 	return chunks, nil
 }
 
-// dispatch sends one RPC per chunk in parallel and returns results ordered by
-// chunk index. The first error from any chunk cancels the rest.
-func (co *Coordinator) dispatch(ctx context.Context, chunks []chunk.Chunk, opts Options) ([]scanner.Result, error) {
+// dispatch runs every chunk through the quorum collector in parallel. The
+// first failing chunk cancels the rest.
+func (co *Coordinator) dispatch(
+	ctx context.Context, chunks []chunk.Chunk, opts Options, replicas int,
+) ([]scanner.Result, error) {
 	results := make([]scanner.Result, len(chunks))
 
 	dispCtx, cancel := context.WithCancel(ctx)
@@ -141,18 +154,10 @@ func (co *Coordinator) dispatch(ctx context.Context, chunks []chunk.Chunk, opts 
 				return
 			}
 
-			cli := co.clients[c.Index%len(co.clients)]
-
-			co.log.Debug(
-				"dispatching chunk",
-				slog.Int("chunk", c.Index),
-				slog.Int("worker", c.Index%len(co.clients)),
-			)
-
-			resp, err := cli.Search(dispCtx, buildRequest(c, opts))
+			res, err := co.runChunkWithQuorum(dispCtx, c, opts, replicas)
 			if err != nil {
 				errOnce.Do(func() {
-					firstErr = fmt.Errorf("coordinator: chunk %d: %w", c.Index, err)
+					firstErr = err
 
 					cancel()
 				})
@@ -160,7 +165,7 @@ func (co *Coordinator) dispatch(ctx context.Context, chunks []chunk.Chunk, opts 
 				return
 			}
 
-			results[c.Index] = fromTransport(resp)
+			results[c.Index] = res
 		}(c)
 	}
 
@@ -175,6 +180,150 @@ func (co *Coordinator) dispatch(ctx context.Context, chunks []chunk.Chunk, opts 
 	}
 
 	return results, nil
+}
+
+// reply carries one worker's response for a single chunk through the runner.
+type reply struct {
+	workerID int
+	resp     *transport.SearchResponse
+	err      error
+}
+
+// runChunkWithQuorum collects replies for one chunk until quorum is reached
+// or the pool is exhausted. Quorum is Replicas/2+1 identical responses by
+// canonical hash.
+func (co *Coordinator) runChunkWithQuorum(
+	parent context.Context, c chunk.Chunk, opts Options, replicas int,
+) (scanner.Result, error) {
+	const quorumDivisor = 2
+
+	threshold := replicas/quorumDivisor + 1
+
+	chunkCtx, cancel := context.WithCancel(parent)
+	defer cancel()
+
+	tried := make(map[int]bool, co.pool.Total())
+	repliesCh := make(chan reply, co.pool.Total())
+
+	inFlight := co.launchInitial(chunkCtx, repliesCh, c, opts, replicas, tried)
+	if inFlight < threshold {
+		return scanner.Result{}, fmt.Errorf(
+			"%w for chunk %d: only %d workers available, need %d",
+			ErrQuorumFailed, c.Index, inFlight, threshold,
+		)
+	}
+
+	counts := make(map[[sha256.Size]byte]int)
+
+	for inFlight > 0 {
+		select {
+		case <-parent.Done():
+			return scanner.Result{}, fmt.Errorf("coordinator: chunk %d: %w", c.Index, parent.Err())
+		case r := <-repliesCh:
+			inFlight--
+
+			if r.err != nil {
+				co.log.Warn(
+					"worker error",
+					slog.Int("chunk", c.Index),
+					slog.Int("worker", r.workerID),
+					slog.Any("err", r.err),
+				)
+
+				if co.tryRecruit(chunkCtx, repliesCh, c, opts, tried) {
+					inFlight++
+				}
+
+				continue
+			}
+
+			h := hashResponse(r.resp)
+			counts[h]++
+
+			co.log.Debug(
+				"worker replied",
+				slog.Int("chunk", c.Index),
+				slog.Int("worker", r.workerID),
+				slog.Int("count", counts[h]),
+			)
+
+			if counts[h] >= threshold {
+				co.log.Debug(
+					"quorum reached",
+					slog.Int("chunk", c.Index),
+					slog.Int("threshold", threshold),
+				)
+
+				return fromTransport(r.resp), nil
+			}
+		}
+	}
+
+	return scanner.Result{}, fmt.Errorf("%w for chunk %d", ErrQuorumFailed, c.Index)
+}
+
+// launchInitial picks up to `replicas` workers and dispatches them. Returns
+// the number actually launched (capped by pool size).
+func (co *Coordinator) launchInitial(
+	ctx context.Context,
+	repliesCh chan<- reply,
+	c chunk.Chunk,
+	opts Options,
+	replicas int,
+	tried map[int]bool,
+) int {
+	launched := 0
+
+	for range replicas {
+		w, ok := co.pool.Get(tried)
+		if !ok {
+			break
+		}
+
+		tried[w.ID] = true
+
+		co.launch(ctx, repliesCh, w, c, opts)
+
+		launched++
+	}
+
+	return launched
+}
+
+// tryRecruit picks one untried worker (if any) and dispatches to it.
+// Returns true when a request was launched.
+func (co *Coordinator) tryRecruit(
+	ctx context.Context,
+	repliesCh chan<- reply,
+	c chunk.Chunk,
+	opts Options,
+	tried map[int]bool,
+) bool {
+	w, ok := co.pool.Get(tried)
+	if !ok {
+		return false
+	}
+
+	tried[w.ID] = true
+
+	co.launch(ctx, repliesCh, w, c, opts)
+
+	return true
+}
+
+// launch fires one Search RPC in its own goroutine. The reply is sent on
+// repliesCh or dropped if ctx is already cancelled (quorum reached).
+func (co *Coordinator) launch(
+	ctx context.Context, repliesCh chan<- reply, w Worker, c chunk.Chunk, opts Options,
+) {
+	go func() {
+		resp, err := w.Client.Search(ctx, buildRequest(c, opts))
+
+		select {
+		case repliesCh <- reply{workerID: w.ID, resp: resp, err: err}:
+		case <-ctx.Done():
+		}
+	}()
 }
 
 // buildRequest builds the wire request for one chunk.
@@ -203,4 +352,31 @@ func fromTransport(resp *transport.SearchResponse) scanner.Result {
 	}
 
 	return scanner.Result{Matches: matches, TotalLines: resp.TotalLines}
+}
+
+// hashResponse returns a deterministic fingerprint of a SearchResponse so the
+// coordinator can compare replicas for byte-identical agreement.
+func hashResponse(r *transport.SearchResponse) [sha256.Size]byte {
+	h := sha256.New()
+
+	var buf [8]byte
+
+	binary.BigEndian.PutUint64(buf[:], uint64(r.TotalLines)) //nolint:gosec // line count is non-negative
+	_, _ = h.Write(buf[:])
+
+	binary.BigEndian.PutUint64(buf[:], uint64(len(r.Matches)))
+	_, _ = h.Write(buf[:])
+
+	for _, m := range r.Matches {
+		binary.BigEndian.PutUint64(buf[:], uint64(m.LineInChunk)) //nolint:gosec // line number is non-negative
+		_, _ = h.Write(buf[:])
+		_, _ = h.Write([]byte(m.Text))
+		_, _ = h.Write([]byte{0}) // separator prevents text/line ambiguity
+	}
+
+	var out [sha256.Size]byte
+
+	copy(out[:], h.Sum(nil))
+
+	return out
 }
