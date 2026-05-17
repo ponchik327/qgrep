@@ -71,7 +71,19 @@ func Run(ctx context.Context, out io.Writer, opts Options) (int, error) {
 		return ExitNoMatch, err
 	}
 
-	return emit(out, results, opts)
+	matchCount, err := scanner.Emit(out, results, scanner.EmitOptions{
+		Count:  opts.Count,
+		LineNo: opts.LineNo,
+	})
+	if err != nil {
+		return ExitNoMatch, fmt.Errorf("local: emit: %w", err)
+	}
+
+	if matchCount == 0 {
+		return ExitNoMatch, nil
+	}
+
+	return ExitMatch, nil
 }
 
 // openFile opens the path read-only and returns it along with its size.
@@ -142,57 +154,4 @@ func scanAll(ctx context.Context, r io.ReaderAt, chunks []chunk.Chunk, m matcher
 	}
 
 	return results, nil
-}
-
-// emit writes the results to out in grep's format and returns the exit code.
-func emit(out io.Writer, results []scanner.Result, opts Options) (int, error) {
-	var (
-		matchCount int
-		globalBase int
-	)
-
-	for _, res := range results {
-		for _, mt := range res.Matches {
-			matchCount++
-
-			if opts.Count {
-				continue
-			}
-
-			global := globalBase + mt.LineInChunk
-			if err := writeLine(out, mt.Line, global, opts.LineNo); err != nil {
-				return ExitNoMatch, err
-			}
-		}
-
-		globalBase += res.TotalLines
-	}
-
-	if opts.Count {
-		if _, err := fmt.Fprintf(out, "%d\n", matchCount); err != nil {
-			return ExitNoMatch, fmt.Errorf("local: write count: %w", err)
-		}
-	}
-
-	if matchCount == 0 {
-		return ExitNoMatch, nil
-	}
-
-	return ExitMatch, nil
-}
-
-// writeLine emits one match in grep's "[lineno:]text" format.
-func writeLine(out io.Writer, line string, lineNo int, withLineNo bool) error {
-	var err error
-	if withLineNo {
-		_, err = fmt.Fprintf(out, "%d:%s\n", lineNo, line)
-	} else {
-		_, err = fmt.Fprintf(out, "%s\n", line)
-	}
-
-	if err != nil {
-		return fmt.Errorf("local: write line: %w", err)
-	}
-
-	return nil
 }
