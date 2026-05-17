@@ -2,11 +2,13 @@ SHELL := /usr/bin/env bash
 .DEFAULT_GOAL := help
 
 # ---- versions (pinned, do not bump casually) --------------------------------
-GOLANGCI_LINT_VERSION := latest
-MOCKERY_VERSION       := latest
-GOFUMPT_VERSION       := latest
-GOIMPORTS_VERSION     := latest
-LEFTHOOK_VERSION      := latest
+GOLANGCI_LINT_VERSION       := latest
+MOCKERY_VERSION             := latest
+GOFUMPT_VERSION             := latest
+GOIMPORTS_VERSION           := latest
+LEFTHOOK_VERSION            := latest
+PROTOC_GEN_GO_VERSION       := latest
+PROTOC_GEN_GO_GRPC_VERSION  := latest
 
 # ---- paths ------------------------------------------------------------------
 MODULE        := github.com/ponchik327/qgrep
@@ -15,11 +17,13 @@ LOCAL_BIN     := $(ROOT_DIR)/bin
 export PATH   := $(LOCAL_BIN):$(PATH)
 export GOBIN  := $(LOCAL_BIN)
 
-GOLANGCI_LINT := $(LOCAL_BIN)/golangci-lint
-MOCKERY       := $(LOCAL_BIN)/mockery
-GOFUMPT       := $(LOCAL_BIN)/gofumpt
-GOIMPORTS     := $(LOCAL_BIN)/goimports
-LEFTHOOK      := $(LOCAL_BIN)/lefthook
+GOLANGCI_LINT      := $(LOCAL_BIN)/golangci-lint
+MOCKERY            := $(LOCAL_BIN)/mockery
+GOFUMPT            := $(LOCAL_BIN)/gofumpt
+GOIMPORTS          := $(LOCAL_BIN)/goimports
+LEFTHOOK           := $(LOCAL_BIN)/lefthook
+PROTOC_GEN_GO      := $(LOCAL_BIN)/protoc-gen-go
+PROTOC_GEN_GO_GRPC := $(LOCAL_BIN)/protoc-gen-go-grpc
 
 # ---- helpers ----------------------------------------------------------------
 
@@ -37,7 +41,7 @@ endef
 
 # ---- tools ------------------------------------------------------------------
 .PHONY: tools
-tools: $(GOLANGCI_LINT) $(MOCKERY) $(GOFUMPT) $(GOIMPORTS) $(LEFTHOOK) ## install all dev tools into ./bin
+tools: $(GOLANGCI_LINT) $(MOCKERY) $(GOFUMPT) $(GOIMPORTS) $(LEFTHOOK) $(PROTOC_GEN_GO) $(PROTOC_GEN_GO_GRPC) ## install all dev tools into ./bin
 
 $(GOLANGCI_LINT):
 	$(call install-tool,$(GOLANGCI_LINT),github.com/golangci/golangci-lint/cmd/golangci-lint,$(GOLANGCI_LINT_VERSION))
@@ -53,6 +57,12 @@ $(GOIMPORTS):
 
 $(LEFTHOOK):
 	$(call install-tool,$(LEFTHOOK),github.com/evilmartians/lefthook,$(LEFTHOOK_VERSION))
+
+$(PROTOC_GEN_GO):
+	$(call install-tool,$(PROTOC_GEN_GO),google.golang.org/protobuf/cmd/protoc-gen-go,$(PROTOC_GEN_GO_VERSION))
+
+$(PROTOC_GEN_GO_GRPC):
+	$(call install-tool,$(PROTOC_GEN_GO_GRPC),google.golang.org/grpc/cmd/protoc-gen-go-grpc,$(PROTOC_GEN_GO_GRPC_VERSION))
 
 .PHONY: install-hooks
 install-hooks: $(LEFTHOOK) ## install lefthook git hooks
@@ -83,12 +93,32 @@ lint: $(GOLANGCI_LINT) ## run golangci-lint
 
 # ---- generate ---------------------------------------------------------------
 .PHONY: mocks
-mocks: $(MOCKERY) ## regenerate mocks (cleans old ones first)
+mocks: $(MOCKERY) $(GOIMPORTS) $(GOFUMPT) ## regenerate mocks (cleans old ones first, then formats)
 	@find . -type d -name mocks -not -path './bin/*' -exec rm -rf {} + 2>/dev/null || true
 	$(MOCKERY)
+	@# Mockery's output is not gofumpt/goimports-canonical; normalise it so
+	@# fmt-check stays green right after regeneration.
+	@find . -type d -name mocks -not -path './bin/*' -print0 | \
+		xargs -0 -I {} sh -c '$(GOFUMPT) -w {}; $(GOIMPORTS) -w -local $(MODULE) {}'
+
+.PHONY: proto
+proto: $(PROTOC_GEN_GO) $(PROTOC_GEN_GO_GRPC) ## generate Go code from .proto files (needs system protoc)
+	@if ! command -v protoc >/dev/null 2>&1; then \
+		echo "protoc not found in PATH. Install once:"; \
+		echo "  Debian/Ubuntu: sudo apt install -y protobuf-compiler"; \
+		echo "  macOS:         brew install protobuf"; \
+		exit 1; \
+	fi
+	@mkdir -p internal/pb
+	protoc \
+		--plugin=protoc-gen-go=$(PROTOC_GEN_GO) \
+		--plugin=protoc-gen-go-grpc=$(PROTOC_GEN_GO_GRPC) \
+		--go_out=. --go_opt=module=$(MODULE) \
+		--go-grpc_out=. --go-grpc_opt=module=$(MODULE) \
+		proto/qgrep.proto
 
 .PHONY: generate
-generate: mocks ## run all code generation
+generate: proto mocks ## run all code generation
 
 # ---- test / build -----------------------------------------------------------
 .PHONY: test

@@ -1,0 +1,52 @@
+// Wire schema for qgrep. The coordinator dispatches one SearchRequest per
+// (chunk, worker) pair and aggregates SearchResponses to apply quorum.
+//
+// Workers re-read their byte range from the shared filesystem — chunk content
+// is never sent over the wire.
+syntax = "proto3";
+
+package qgrep.v1;
+
+option go_package = "github.com/ponchik327/qgrep/internal/pb;pb";
+
+// Qgrep is the worker-facing RPC service.
+service Qgrep {
+  // Search runs a single grep pass over one chunk of a file.
+  rpc Search(SearchRequest) returns (SearchResponse) {}
+}
+
+// SearchRequest tells the worker which byte range of which file to scan with
+// which pattern and grep flags.
+message SearchRequest {
+  // file is the path on the shared filesystem.
+  string file = 1;
+
+  // start is the inclusive byte offset of the chunk.
+  int64 start = 2;
+  // end is the exclusive byte offset of the chunk.
+  int64 end = 3;
+  // chunk_index is the coordinator-assigned id used for logging and quorum.
+  int32 chunk_index = 4;
+
+  string pattern = 5;
+  bool ignore_case = 6; // -i
+  bool invert = 7;      // -v
+  bool regexp = 8;      // -E
+}
+
+// MatchedLine is one line that matched the predicate within a single chunk.
+message MatchedLine {
+  // line_in_chunk is the 1-based line offset within the chunk. The
+  // coordinator translates it into a global line number via a prefix sum
+  // over total_lines from earlier chunks.
+  int32 line_in_chunk = 1;
+  string text = 2;
+}
+
+// SearchResponse is the worker's reply for one chunk.
+message SearchResponse {
+  repeated MatchedLine matches = 1;
+  // total_lines is the total number of newline-terminated lines in the
+  // chunk, needed for global line numbering across chunks.
+  int32 total_lines = 2;
+}

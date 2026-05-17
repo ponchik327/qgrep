@@ -3,5 +3,7 @@ dir: "{{.InterfaceDir}}/mocks"
 mockname: "{{.InterfaceName}}"
 filename: "{{.InterfaceName | snakecase}}.go"
 outpkg: "mocks"
-# Filled in as interfaces appear. Each entry: package path -> interfaces: { Name: {} }.
-packages: {}
+packages:
+  github.com/ponchik327/qgrep/internal/transport:
+    interfaces:
+      Client:
