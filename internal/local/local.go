@@ -8,7 +8,6 @@ package local
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/ponchik327/qgrep/internal/chunk"
 	"github.com/ponchik327/qgrep/internal/matcher"
+	"github.com/ponchik327/qgrep/internal/scanner"
 )
 
 // ExitMatch is grep's "at least one line matched" exit code.
@@ -76,7 +76,6 @@ func Run(ctx context.Context, out io.Writer, opts Options) (int, error) {
 
 // openFile opens the path read-only and returns it along with its size.
 func openFile(path string) (*os.File, int64, error) {
-	// Reading a user-supplied path is the entire point of this CLI tool.
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, 0, fmt.Errorf("local: open %q: %w", path, err)
@@ -92,24 +91,11 @@ func openFile(path string) (*os.File, int64, error) {
 	return file, info.Size(), nil
 }
 
-// chunkResult holds one chunk's worth of matches plus its total line count.
-type chunkResult struct {
-	matches    []chunkMatch
-	totalLines int
-}
-
-// chunkMatch is a single matched line tagged with its 1-based offset within
-// the chunk (translated to a global line number at emit time).
-type chunkMatch struct {
-	lineInChunk int
-	line        []byte
-}
-
-// scanAll runs scanChunk in parallel for each chunk and returns the results in
-// chunk-index order. It cancels in-flight work as soon as one chunk fails or
-// ctx is cancelled.
-func scanAll(ctx context.Context, r io.ReaderAt, chunks []chunk.Chunk, m matcher.Matcher) ([]chunkResult, error) {
-	results := make([]chunkResult, len(chunks))
+// scanAll runs scanner.Scan in parallel for each chunk and returns the
+// results in chunk-index order. It cancels in-flight work as soon as one
+// chunk fails or ctx is cancelled.
+func scanAll(ctx context.Context, r io.ReaderAt, chunks []chunk.Chunk, m matcher.Matcher) ([]scanner.Result, error) {
+	results := make([]scanner.Result, len(chunks))
 
 	scanCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -130,7 +116,7 @@ func scanAll(ctx context.Context, r io.ReaderAt, chunks []chunk.Chunk, m matcher
 				return
 			}
 
-			res, err := scanChunk(r, c, m)
+			res, err := scanner.Scan(r, c, m)
 			if err != nil {
 				errOnce.Do(func() {
 					firstErr = err
@@ -158,80 +144,28 @@ func scanAll(ctx context.Context, r io.ReaderAt, chunks []chunk.Chunk, m matcher
 	return results, nil
 }
 
-// scanChunk reads the chunk's bytes once, iterates its lines, and collects
-// the ones that the matcher accepts.
-func scanChunk(r io.ReaderAt, c chunk.Chunk, m matcher.Matcher) (chunkResult, error) {
-	buf := make([]byte, c.Size())
-
-	_, err := r.ReadAt(buf, c.Start)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return chunkResult{}, fmt.Errorf("local: read chunk %d: %w", c.Index, err)
-	}
-
-	var (
-		matches []chunkMatch
-		lineNo  int
-		start   int
-	)
-
-	for i, b := range buf {
-		if b != '\n' {
-			continue
-		}
-
-		lineNo++
-
-		line := buf[start:i]
-		if m.Match(line) {
-			matches = append(matches, chunkMatch{lineInChunk: lineNo, line: copyLine(line)})
-		}
-
-		start = i + 1
-	}
-
-	// Tail line without a trailing '\n' (only legal in the file's final chunk).
-	if start < len(buf) {
-		lineNo++
-
-		line := buf[start:]
-		if m.Match(line) {
-			matches = append(matches, chunkMatch{lineInChunk: lineNo, line: copyLine(line)})
-		}
-	}
-
-	return chunkResult{matches: matches, totalLines: lineNo}, nil
-}
-
-// copyLine returns a fresh copy of line so it survives buf being released.
-func copyLine(line []byte) []byte {
-	out := make([]byte, len(line))
-	copy(out, line)
-
-	return out
-}
-
 // emit writes the results to out in grep's format and returns the exit code.
-func emit(out io.Writer, results []chunkResult, opts Options) (int, error) {
+func emit(out io.Writer, results []scanner.Result, opts Options) (int, error) {
 	var (
 		matchCount int
 		globalBase int
 	)
 
 	for _, res := range results {
-		for _, mt := range res.matches {
+		for _, mt := range res.Matches {
 			matchCount++
 
 			if opts.Count {
 				continue
 			}
 
-			global := globalBase + mt.lineInChunk
-			if err := writeLine(out, mt.line, global, opts.LineNo); err != nil {
+			global := globalBase + mt.LineInChunk
+			if err := writeLine(out, mt.Line, global, opts.LineNo); err != nil {
 				return ExitNoMatch, err
 			}
 		}
 
-		globalBase += res.totalLines
+		globalBase += res.TotalLines
 	}
 
 	if opts.Count {
@@ -248,7 +182,7 @@ func emit(out io.Writer, results []chunkResult, opts Options) (int, error) {
 }
 
 // writeLine emits one match in grep's "[lineno:]text" format.
-func writeLine(out io.Writer, line []byte, lineNo int, withLineNo bool) error {
+func writeLine(out io.Writer, line string, lineNo int, withLineNo bool) error {
 	var err error
 	if withLineNo {
 		_, err = fmt.Fprintf(out, "%d:%s\n", lineNo, line)

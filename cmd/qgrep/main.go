@@ -14,11 +14,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
 
 	"github.com/ponchik327/qgrep/internal/local"
+	"github.com/ponchik327/qgrep/internal/worker"
 )
 
 // exitUsage is the conventional shell exit code for CLI usage errors.
@@ -55,9 +57,7 @@ func run() int {
 
 	switch os.Args[1] {
 	case "serve":
-		fmt.Fprintln(os.Stderr, "qgrep: 'serve' not implemented yet")
-
-		return 1
+		return runServe(ctx, os.Args[2:])
 	case "search":
 		fmt.Fprintln(os.Stderr, "qgrep: 'search' not implemented yet")
 
@@ -73,6 +73,41 @@ func run() int {
 
 		return exitUsage
 	}
+}
+
+// runServe parses the `serve` subcommand flags and runs the worker server.
+func runServe(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	listen := fs.String("listen", "127.0.0.1:7070", "address to listen on")
+
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "usage: qgrep serve --listen <addr>\n")
+		fs.PrintDefaults()
+	}
+
+	if err := fs.Parse(args); err != nil {
+		return exitUsage
+	}
+
+	log := newLogger()
+	if err := worker.Serve(ctx, *listen, log); err != nil {
+		fmt.Fprintf(os.Stderr, "qgrep: %v\n", err)
+
+		return 1
+	}
+
+	return 0
+}
+
+// newLogger returns a stderr slog logger. QGREP_DEBUG=1 raises the level to
+// Debug so per-chunk activity is visible during demos.
+func newLogger() *slog.Logger {
+	level := slog.LevelInfo
+	if os.Getenv("QGREP_DEBUG") == "1" {
+		level = slog.LevelDebug
+	}
+
+	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 }
 
 // runLocal parses the `local` subcommand flags and dispatches to local.Run.
