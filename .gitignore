@@ -1,0 +1,12 @@
+# build artifacts
+/bin/
+
+# coverage
+coverage.out
+coverage.html
+
+# editor / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store

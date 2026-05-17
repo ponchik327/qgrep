@@ -1,0 +1,168 @@
+# Strict-by-default config. Linters are listed explicitly (no enable-all) so the
+# set is reproducible across golangci-lint upgrades.
+run:
+  timeout: 5m
+  tests: true
+
+output:
+  formats:
+    - format: colored-line-number
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+  exclude-dirs:
+    - internal/pb
+    - bin
+  exclude-rules:
+    # tests get a lot of slack: long table tests, magic numbers, duplicated
+    # setup, and bare error checks are normal in test code.
+    - path: _test\.go
+      linters:
+        - funlen
+        - dupl
+        - gocognit
+        - cyclop
+        - err113
+        - wrapcheck
+        - mnd
+        - lll
+        - maintidx
+        - nestif
+    # main.go is the CLI entry point — printing to stdout/stderr is the job.
+    - path: cmd/qgrep/main\.go
+      linters:
+        - forbidigo
+    # generated mocks: skip everything.
+    - path: mocks/
+      linters:
+        - typecheck
+        - revive
+        - stylecheck
+        - unused
+
+linters:
+  disable-all: true
+  enable:
+    # core correctness
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - gosimple
+    - typecheck
+    # extended set
+    - asasalint
+    - asciicheck
+    - bidichk
+    - bodyclose
+    - contextcheck
+    - copyloopvar
+    - cyclop
+    - decorder
+    - dupl
+    - durationcheck
+    - err113
+    - errchkjson
+    - errname
+    - errorlint
+    - exhaustive
+    - fatcontext
+    - forbidigo
+    - forcetypeassert
+    - funlen
+    - gci
+    - gochecknoinits
+    - gocognit
+    - goconst
+    - gocritic
+    - gocyclo
+    - godot
+    - gofmt
+    - gofumpt
+    - goheader
+    - goimports
+    - gomoddirectives
+    - gomodguard
+    - goprintffuncname
+    - gosec
+    - intrange
+    - lll
+    - loggercheck
+    - maintidx
+    - makezero
+    - mirror
+    - misspell
+    - mnd
+    - musttag
+    - nakedret
+    - nestif
+    - nilerr
+    - nilnil
+    - noctx
+    - nolintlint
+    - nonamedreturns
+    - nosprintfhostport
+    - paralleltest
+    - perfsprint
+    - prealloc
+    - predeclared
+    - promlinter
+    - reassign
+    - revive
+    - rowserrcheck
+    - sloglint
+    - spancheck
+    - sqlclosecheck
+    - stylecheck
+    - tagalign
+    - tagliatelle
+    - testableexamples
+    - testifylint
+    - testpackage
+    - thelper
+    - tparallel
+    - unconvert
+    - unparam
+    - usestdlibvars
+    - wastedassign
+    - whitespace
+    - wrapcheck
+    - wsl
+  # Disabled with reason:
+  #   depguard       — no import policing needed in a teaching project
+  #   exhaustruct    — too noisy for Go structs that rely on zero values
+  #   gochecknoglobals — flag.NewFlagSet etc. live as package globals
+  #   ireturn        — clashes with returning interfaces from constructors
+  #   varnamelen     — subjective, fights short loop variables
+  #   nlreturn       — conflicts with wsl
+
+linters-settings:
+  lll:
+    line-length: 140
+  funlen:
+    lines: 80
+    statements: 50
+  cyclop:
+    max-complexity: 15
+  gocognit:
+    min-complexity: 20
+  gci:
+    sections:
+      - standard
+      - default
+      - prefix(github.com/ponchik327/qgrep)
+  gofumpt:
+    extra-rules: true
+  mnd:
+    ignored-functions:
+      - 'os.OpenFile'
+      - 'os.Mkdir'
+      - 'os.MkdirAll'
+      - 'make'
+  revive:
+    rules:
+      - name: exported
+        arguments:
+          - disableStutteringCheck

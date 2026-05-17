@@ -1,0 +1,7 @@
+with-expecter: true
+dir: "{{.InterfaceDir}}/mocks"
+mockname: "{{.InterfaceName}}"
+filename: "{{.InterfaceName | snakecase}}.go"
+outpkg: "mocks"
+# Filled in as interfaces appear. Each entry: package path -> interfaces: { Name: {} }.
+packages: {}

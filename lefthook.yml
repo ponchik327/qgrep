@@ -1,0 +1,11 @@
+pre-commit:
+  parallel: false
+  commands:
+    fmt-check:
+      run: make fmt-check
+    lint:
+      glob: "*.go"
+      run: make lint
+    test:
+      glob: "*.go"
+      run: make test
