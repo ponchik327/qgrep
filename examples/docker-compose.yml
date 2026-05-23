@@ -1,0 +1,40 @@
+# Three qgrep workers on a shared bind-mount that provides the file each
+# worker re-reads. The coordinator is meant to be run from the host:
+#
+#   docker compose -f examples/docker-compose.yml up -d --build
+#   ./bin/qgrep search -in --workers 127.0.0.1:7301,127.0.0.1:7302,127.0.0.1:7303 \
+#       --replicas 3 error examples/sample-data/lorem.txt
+#   docker compose -f examples/docker-compose.yml down
+#
+# Bind mount means the path inside the container must equal the path on the
+# host, which keeps the --workers/coordinator file path consistent.
+services:
+  worker1:
+    build:
+      context: ..
+      dockerfile: examples/Dockerfile
+    command: ["serve", "--listen", "0.0.0.0:7070"]
+    ports: ["7301:7070"]
+    volumes:
+      - "../examples/sample-data:/qgrep/examples/sample-data:ro"
+    working_dir: /qgrep
+
+  worker2:
+    build:
+      context: ..
+      dockerfile: examples/Dockerfile
+    command: ["serve", "--listen", "0.0.0.0:7070"]
+    ports: ["7302:7070"]
+    volumes:
+      - "../examples/sample-data:/qgrep/examples/sample-data:ro"
+    working_dir: /qgrep
+
+  worker3:
+    build:
+      context: ..
+      dockerfile: examples/Dockerfile
+    command: ["serve", "--listen", "0.0.0.0:7070"]
+    ports: ["7303:7070"]
+    volumes:
+      - "../examples/sample-data:/qgrep/examples/sample-data:ro"
+    working_dir: /qgrep

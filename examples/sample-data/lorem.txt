@@ -1,0 +1,18 @@
+error: connection refused on startup
+ok: handler registered
+warn: degraded cache hit rate
+ok: handler registered
+error: timeout reading upstream
+ok: request processed in 12ms
+ERROR caps: invariant violated
+ok: request processed in 8ms
+warn: queue depth above threshold
+ok: handler registered
+error: connection refused on retry
+ok: request processed in 5ms
+ok: request processed in 11ms
+ERROR caps: schema mismatch
+warn: degraded cache hit rate
+ok: request processed in 9ms
+error: timeout reading upstream
+ok: shutdown complete

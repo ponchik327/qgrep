@@ -199,13 +199,22 @@ func (co *Coordinator) runChunkWithQuorum(
 
 	threshold := replicas/quorumDivisor + 1
 
+	// rpcWG tracks every Search goroutine. We wait on it before returning so
+	// no RPC outlives this function: that keeps mock expectations satisfied
+	// in tests and avoids leaking goroutines in production. Defers run LIFO,
+	// so the order below is intentional — cancel runs first (unblocking the
+	// in-flight RPCs), then rpcWG.Wait() drains them.
+	var rpcWG sync.WaitGroup
+
+	defer rpcWG.Wait()
+
 	chunkCtx, cancel := context.WithCancel(parent)
 	defer cancel()
 
 	tried := make(map[int]bool, co.pool.Total())
 	repliesCh := make(chan reply, co.pool.Total())
 
-	inFlight := co.launchInitial(chunkCtx, repliesCh, c, opts, replicas, tried)
+	inFlight := co.launchInitial(chunkCtx, &rpcWG, repliesCh, c, opts, replicas, tried)
 	if inFlight < threshold {
 		return scanner.Result{}, fmt.Errorf(
 			"%w for chunk %d: only %d workers available, need %d",
@@ -230,7 +239,7 @@ func (co *Coordinator) runChunkWithQuorum(
 					slog.Any("err", r.err),
 				)
 
-				if co.tryRecruit(chunkCtx, repliesCh, c, opts, tried) {
+				if co.tryRecruit(chunkCtx, &rpcWG, repliesCh, c, opts, tried) {
 					inFlight++
 				}
 
@@ -266,6 +275,7 @@ func (co *Coordinator) runChunkWithQuorum(
 // the number actually launched (capped by pool size).
 func (co *Coordinator) launchInitial(
 	ctx context.Context,
+	wg *sync.WaitGroup,
 	repliesCh chan<- reply,
 	c chunk.Chunk,
 	opts Options,
@@ -282,7 +292,7 @@ func (co *Coordinator) launchInitial(
 
 		tried[w.ID] = true
 
-		co.launch(ctx, repliesCh, w, c, opts)
+		co.launch(ctx, wg, repliesCh, w, c, opts)
 
 		launched++
 	}
@@ -294,6 +304,7 @@ func (co *Coordinator) launchInitial(
 // Returns true when a request was launched.
 func (co *Coordinator) tryRecruit(
 	ctx context.Context,
+	wg *sync.WaitGroup,
 	repliesCh chan<- reply,
 	c chunk.Chunk,
 	opts Options,
@@ -306,17 +317,22 @@ func (co *Coordinator) tryRecruit(
 
 	tried[w.ID] = true
 
-	co.launch(ctx, repliesCh, w, c, opts)
+	co.launch(ctx, wg, repliesCh, w, c, opts)
 
 	return true
 }
 
 // launch fires one Search RPC in its own goroutine. The reply is sent on
-// repliesCh or dropped if ctx is already cancelled (quorum reached).
+// repliesCh or dropped if ctx is already cancelled (quorum reached). The
+// goroutine is tracked in wg so callers can wait for it.
 func (co *Coordinator) launch(
-	ctx context.Context, repliesCh chan<- reply, w Worker, c chunk.Chunk, opts Options,
+	ctx context.Context, wg *sync.WaitGroup, repliesCh chan<- reply, w Worker, c chunk.Chunk, opts Options,
 ) {
+	wg.Add(1)
+
 	go func() {
+		defer wg.Done()
+
 		resp, err := w.Client.Search(ctx, buildRequest(c, opts))
 
 		select {
